@@ -71,8 +71,8 @@ const computeBalances = async (employee: { id: string; companyId: string; leaveG
 
 interface IPlanOptions {
     // re-validating a pending application on approval: skip it in the overlap check
-    // and give its own days back to the balance (they are already counted as pending)
-    existing?: { id: string; dayCount: number };
+    // and omit it from pending days only in the bucket that originally included it
+    existing?: { id: string };
     requireActiveType?: boolean; // new applications need an active type
     // new / edited applications only: back-dating and notice limits (not re-checked on approval)
     checkTiming?: boolean;
@@ -81,7 +81,7 @@ interface IPlanOptions {
 }
 
 /** Validate a leave request and work out its day count, without saving anything. */
-const planLeave = async (employee: LeaveEmployee, input: ILeavePreviewQuery, options: IPlanOptions = {}) => {
+const planLeave = async (employee: LeaveEmployee, input: ILeavePreviewQuery, options: IPlanOptions = {}, db: Prisma.TransactionClient = prisma) => {
     const { fromDate, toDate } = input;
     const dayType = input.dayType ?? LeaveDayType.FULL;
     const isHalfDay = dayType !== LeaveDayType.FULL;
@@ -91,8 +91,8 @@ const planLeave = async (employee: LeaveEmployee, input: ILeavePreviewQuery, opt
     }
 
     const [policy, leaveYear] = await Promise.all([
-        leaveCalendar.getProcessPolicy(employee.companyId),
-        leaveCalendar.leaveYearForDate(employee.companyId, fromDate),
+        leaveCalendar.getProcessPolicy(employee.companyId, db),
+        leaveCalendar.leaveYearForDate(employee.companyId, fromDate, db),
     ]);
 
     if (toDate > leaveYear.to) {
@@ -108,7 +108,7 @@ const planLeave = async (employee: LeaveEmployee, input: ILeavePreviewQuery, opt
     }
 
     if (options.checkTiming && (policy.maxBackdatedDays !== null || policy.minNoticeDays > 0)) {
-        const today = await leaveCalendar.companyToday(employee.companyId);
+        const today = await leaveCalendar.companyToday(employee.companyId, db);
 
         if (policy.maxBackdatedDays !== null && fromDate < dateTimeUtils.addDays(today, -policy.maxBackdatedDays)) {
             throw new AppError(status.BAD_REQUEST, `Leave can start at most ${policy.maxBackdatedDays} day(s) in the past`);
@@ -126,7 +126,7 @@ const planLeave = async (employee: LeaveEmployee, input: ILeavePreviewQuery, opt
         throw new AppError(status.BAD_REQUEST, "Leave cannot end after the separation date");
     }
 
-    const leaveType = await prisma.leaveType.findFirst({
+    const leaveType = await db.leaveType.findFirst({
         where: {
             id: input.leaveTypeId,
             companyId: employee.companyId,
@@ -147,7 +147,7 @@ const planLeave = async (employee: LeaveEmployee, input: ILeavePreviewQuery, opt
     }
 
     // working days only: holidays and policy weekends inside the range are free
-    const calendar = await attendanceEngine.loadCompanyCalendar(employee.companyId, fromDate, toDate);
+    const calendar = await attendanceEngine.loadCompanyCalendar(employee.companyId, fromDate, toDate, db);
 
     const days = dateTimeUtils.eachDate(fromDate, toDate).map((date) => {
         const holiday = attendanceEngine.pickHoliday(calendar.holidays, employee, date);
@@ -169,7 +169,7 @@ const planLeave = async (employee: LeaveEmployee, input: ILeavePreviewQuery, opt
 
     // the employee's leave group may cap a single application of this type (working days)
     if (employee.leaveGroupId) {
-        const groupType = await prisma.leaveGroupType.findUnique({
+        const groupType = await db.leaveGroupType.findUnique({
             where: { leaveGroupId_leaveTypeId: { leaveGroupId: employee.leaveGroupId, leaveTypeId: leaveType.id } },
             select: { maxDaysPerApplication: true },
         })
@@ -181,7 +181,7 @@ const planLeave = async (employee: LeaveEmployee, input: ILeavePreviewQuery, opt
     // overlap with another pending / approved application (two different halves of one day are fine),
     // unless the policy allows several applications on the same day
     if (!policy.allowMultipleApplications) {
-        const overlapping = await prisma.leaveApplication.findMany({
+        const overlapping = await db.leaveApplication.findMany({
             where: {
                 employeeId: employee.id,
                 status: { in: ACTIVE_STATUSES },
@@ -202,10 +202,10 @@ const planLeave = async (employee: LeaveEmployee, input: ILeavePreviewQuery, opt
         }
     }
 
-    const [balance] = await leaveCalendar.computeBalances(employee, leaveYear, [leaveType.id]);
+    const [balance] = await leaveCalendar.computeBalances(employee, leaveYear, [leaveType.id], db, options.existing?.id);
 
     if (balance && balance.remaining !== null && !policy.allowNegativeBalance) {
-        const available = balance.remaining + (options.existing?.dayCount ?? 0);
+        const available = balance.remaining;
 
         if (dayCount > available) {
             throw new AppError(
@@ -237,14 +237,14 @@ const previewLeave = async (user: IRequestUser, query: ILeavePreviewQuery) => {
 }
 
 /** My own pending application (only pending ones can be edited). */
-const findMyPending = async (id: string, employeeId: string) => {
-    const leave = await prisma.leaveApplication.findFirst({ where: { id, employeeId }, select: { id: true, dayCount: true, status: true } });
+const findMyPending = async (id: string, employeeId: string, db: Prisma.TransactionClient = prisma) => {
+    const leave = await db.leaveApplication.findFirst({ where: { id, employeeId }, select: { id: true, updatedAt: true, status: true } });
 
     if (!leave) throw new AppError(status.NOT_FOUND, "Leave application not found");
     if (leave.status !== RequestStatus.PENDING) {
         throw new AppError(status.BAD_REQUEST, `Only pending applications can be changed (this one is ${leave.status.toLowerCase()})`);
     }
-    return { id: leave.id, dayCount: leave.dayCount };
+    return leave;
 }
 
 /** Requester edits a pending application: same checks as applying, against the new dates / type. */
@@ -252,27 +252,30 @@ const updateMyLeave = async (id: string, user: IRequestUser, payload: IApplyLeav
     const employee = await employeeAccess.getEmployeeOfUser(user);
     assertInService(employee);
 
-    const existing = await findMyPending(id, employee.id);
-    const plan = await planLeave(employee, payload, { requireActiveType: true, existing, checkTiming: true });
+    return leaveCalendar.withEmployeeLock(employee.id, async (tx) => {
+        const existing = await findMyPending(id, employee.id, tx);
+        const plan = await planLeave(employee, payload, { requireActiveType: true, existing, checkTiming: true }, tx);
 
-    // the status guard stops an edit racing with the approver's decision
-    const { count } = await prisma.leaveApplication.updateMany({
-        where: { id, employeeId: employee.id, status: RequestStatus.PENDING },
-        data: {
-            leaveTypeId: plan.leaveType.id,
-            fromDate: dateTimeUtils.toDbDate(plan.fromDate),
-            toDate: dateTimeUtils.toDbDate(plan.toDate),
-            dayType: plan.dayType,
-            dayCount: plan.dayCount,
-            reason: payload.reason,
-        },
-    })
+        // the status guard stops an edit racing with the approver's decision
+        const { count } = await tx.leaveApplication.updateMany({
+            where: { id, updatedAt: existing.updatedAt, employeeId: employee.id, status: RequestStatus.PENDING },
+            data: {
+                leaveTypeId: plan.leaveType.id,
+                fromDate: dateTimeUtils.toDbDate(plan.fromDate),
+                toDate: dateTimeUtils.toDbDate(plan.toDate),
+                dayType: plan.dayType,
+                dayCount: plan.dayCount,
+                reason: payload.reason,
+                updatedAt: new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1)),
+            },
+        })
 
-    if (count === 0) {
-        throw new AppError(status.CONFLICT, "This application was decided or cancelled in the meantime");
-    }
+        if (count === 0) {
+            throw new AppError(status.CONFLICT, "This application was decided or cancelled in the meantime");
+        }
 
-    return prisma.leaveApplication.findUniqueOrThrow({ where: { id }, include: { leaveType: { select: leaveTypeBrief } } });
+        return tx.leaveApplication.findUniqueOrThrow({ where: { id }, include: { leaveType: { select: leaveTypeBrief } } });
+    });
 }
 
 /**
@@ -284,30 +287,38 @@ const applyLeave = async (user: IRequestUser, payload: IApplyLeavePayload) => {
     assertInService(employee);
 
     const byManager = employee.userId !== user.userId;
-    const plan = await planLeave(employee, payload, { requireActiveType: true, checkTiming: true, byManager });
+    const created = await leaveCalendar.withEmployeeLock(employee.id, async (tx) => {
+        const plan = await planLeave(employee, payload, { requireActiveType: true, checkTiming: true, byManager }, tx);
+        const autoApprove = byManager && permissionScope(user, "leave.approve") === "COMPANY"
+            && (await leaveCalendar.getProcessPolicy(employee.companyId, tx)).autoApproveAdminApplications;
+        return tx.leaveApplication.create({
+            data: {
+                companyId: employee.companyId,
+                employeeId: employee.id,
+                leaveTypeId: plan.leaveType.id,
+                fromDate: dateTimeUtils.toDbDate(plan.fromDate),
+                toDate: dateTimeUtils.toDbDate(plan.toDate),
+                dayType: plan.dayType,
+                dayCount: plan.dayCount,
+                reason: payload.reason,
+                ...(autoApprove && {
+                    status: RequestStatus.APPROVED,
+                    actionAt: new Date(),
+                    actionById: user.userId,
+                    actionRemarks: "Approved on entry by HR",
+                }),
+            },
+            include: { leaveType: { select: leaveTypeBrief } },
+        })
+    });
 
-    const created = await prisma.leaveApplication.create({
-        data: {
-            companyId: employee.companyId,
-            employeeId: employee.id,
-            leaveTypeId: plan.leaveType.id,
-            fromDate: dateTimeUtils.toDbDate(plan.fromDate),
-            toDate: dateTimeUtils.toDbDate(plan.toDate),
-            dayType: plan.dayType,
-            dayCount: plan.dayCount,
-            reason: payload.reason,
-        },
-        include: { leaveType: { select: leaveTypeBrief } },
-    })
-
-    if (byManager && permissionScope(user, "leave.approve") === "COMPANY") {
-        const policy = await leaveCalendar.getProcessPolicy(employee.companyId);
-        if (policy.autoApproveAdminApplications) {
-            const { leave } = await decideLeave(created.id, { status: RequestStatus.APPROVED, remarks: "Approved on entry by HR" }, { ...user, managementScope: "COMPANY" });
-            return leave;
-        }
+    if (created.status === RequestStatus.APPROVED) {
+        await recomputeAttendance(employee.id, dateTimeUtils.fromDbDate(created.fromDate), dateTimeUtils.fromDbDate(created.toDate));
+        return prisma.leaveApplication.findUniqueOrThrow({
+            where: { id: created.id },
+            include: { employee: { select: employeeBrief }, leaveType: { select: leaveTypeBrief } },
+        });
     }
-
     return created;
 }
 
@@ -375,7 +386,9 @@ const getAllLeaves = async (user: IRequestUser, query: ILeaveQuery) => {
             skip,
             take: limit,
             include: { employee: { select: employeeBrief }, leaveType: { select: leaveTypeBrief } },
-            orderBy: [{ createdAt: "desc" }],
+            orderBy: query.orderBy === "fromDate"
+                ? [{ fromDate: "asc" }, { id: "asc" }]
+                : [{ createdAt: "desc" }, { id: "desc" }],
         }),
         prisma.leaveApplication.count({ where }),
     ]);
@@ -408,11 +421,24 @@ const getLeaveById = async (id: string, user: IRequestUser) => {
     return application;
 }
 
+const recomputeAttendance = async (employeeId: string, fromDate: string, toDate: string) => {
+    const employee = await attendanceEngine.loadEmployee(employeeId);
+    if (!employee) return 0;
+    const today = dateTimeUtils.todayIn(attendanceEngine.getTimeZone(employee));
+    if (fromDate > today) return 0;
+    const records = await attendanceEngine.computeRange(employee.id, fromDate, toDate < today ? toDate : today);
+    return records.length;
+}
+
 const decideLeave = async (id: string, payload: IDecideLeavePayload, user: IRequestUser) => {
     const application = await getLeaveById(id, user);
 
     if (application.employee.userId === user.userId) {
         throw new AppError(status.FORBIDDEN, "You cannot approve or reject your own leave");
+    }
+
+    if (payload.expectedUpdatedAt && Date.parse(payload.expectedUpdatedAt) !== application.updatedAt.getTime()) {
+        throw new AppError(status.CONFLICT, "The application changed. Review the latest version before deciding.");
     }
 
     if (application.status !== RequestStatus.PENDING) {
@@ -423,50 +449,49 @@ const decideLeave = async (id: string, payload: IDecideLeavePayload, user: IRequ
 
     const fromDate = dateTimeUtils.fromDbDate(application.fromDate);
     const toDate = dateTimeUtils.fromDbDate(application.toDate);
-    let dayCount = application.dayCount;
+    await leaveCalendar.withEmployeeLock(application.employeeId, async (tx) => {
+        const latest = await tx.leaveApplication.findUnique({ where: { id }, select: { updatedAt: true, status: true } });
+        if (!latest || latest.status !== RequestStatus.PENDING || latest.updatedAt.getTime() !== application.updatedAt.getTime()) {
+            throw new AppError(status.CONFLICT, "This application changed. Refresh and review it again.");
+        }
 
-    if (payload.status === RequestStatus.APPROVED) {
-        const employee = await prisma.employee.findUniqueOrThrow({ where: { id: application.employeeId } });
+        let dayCount = application.dayCount;
 
-        // balance, overlap and holidays may have changed since the employee applied
-        const plan = await planLeave(employee, {
-            leaveTypeId: application.leaveTypeId,
-            fromDate,
-            toDate,
-            dayType: application.dayType,
-        }, { existing: { id, dayCount: application.dayCount } });
+        if (payload.status === RequestStatus.APPROVED) {
+            const employee = await tx.employee.findUniqueOrThrow({ where: { id: application.employeeId } });
 
-        dayCount = plan.dayCount;
-    }
+            // balance, overlap and holidays may have changed since the employee applied
+            const plan = await planLeave(employee, {
+                leaveTypeId: application.leaveTypeId,
+                fromDate,
+                toDate,
+                dayType: application.dayType,
+            }, { existing: { id } }, tx);
 
-    // the status guard lets only one approver win
-    const { count } = await prisma.leaveApplication.updateMany({
-        where: { id, status: RequestStatus.PENDING },
-        data: {
-            status: payload.status,
-            dayCount,
-            actionById: user.userId,
-            actionAt: new Date(),
-            actionRemarks: payload.remarks,
-        },
-    })
+            dayCount = plan.dayCount;
+        }
 
-    if (count === 0) {
-        throw new AppError(status.CONFLICT, "This leave application was already decided or cancelled");
-    }
+        // the status guard lets only one approver win
+        const { count } = await tx.leaveApplication.updateMany({
+            where: { id, status: RequestStatus.PENDING, updatedAt: application.updatedAt },
+            data: {
+                status: payload.status,
+                dayCount,
+                actionById: user.userId,
+                actionAt: new Date(),
+                actionRemarks: payload.remarks,
+            },
+        })
+
+        if (count === 0) {
+            throw new AppError(status.CONFLICT, "This application changed. Refresh and review it again.");
+        }
+    });
 
     // past / current days of the leave get L / LFH / LSH now
-    let recomputedDays = 0;
-
-    if (payload.status === RequestStatus.APPROVED) {
-        const employee = await attendanceEngine.loadEmployee(application.employeeId);
-        const today = employee ? dateTimeUtils.todayIn(attendanceEngine.getTimeZone(employee)) : fromDate;
-
-        if (employee && fromDate <= today) {
-            const records = await attendanceEngine.computeRange(employee.id, fromDate, toDate < today ? toDate : today);
-            recomputedDays = records.length;
-        }
-    }
+    const recomputedDays = payload.status === RequestStatus.APPROVED
+        ? await recomputeAttendance(application.employeeId, fromDate, toDate)
+        : 0;
 
     const leave = await prisma.leaveApplication.findUniqueOrThrow({
         where: { id },
@@ -511,8 +536,6 @@ const upsertLeaveBalance = async (user: IRequestUser, payload: IUpsertLeaveBalan
         throw new AppError(status.NOT_FOUND, "Leave type not found");
     }
 
-    leaveCalendar.assertLeaveYearOpen(await leaveCalendar.leaveYearByKey(employee.companyId, payload.year));
-
     const data = {
         ...(payload.entitled !== undefined && { entitled: payload.entitled }),
         ...(payload.carried !== undefined && { carried: payload.carried }),
@@ -520,14 +543,19 @@ const upsertLeaveBalance = async (user: IRequestUser, payload: IUpsertLeaveBalan
         ...(payload.remarks !== undefined && { remarks: payload.remarks }),
     };
 
-    await prisma.leaveBalance.upsert({
-        where: { employeeId_leaveTypeId_year: { employeeId: employee.id, leaveTypeId: leaveType.id, year: payload.year } },
-        create: { companyId: employee.companyId, employeeId: employee.id, leaveTypeId: leaveType.id, year: payload.year, ...data },
-        update: data,
-    })
+    return leaveCalendar.withEmployeeLock(employee.id, async (tx) => {
+        const year = await leaveCalendar.leaveYearByKey(employee.companyId, payload.year, tx);
+        leaveCalendar.assertLeaveYearOpen(year);
 
-    const [balance] = await computeBalances(employee, payload.year, [leaveType.id]);
-    return balance;
+        await tx.leaveBalance.upsert({
+            where: { employeeId_leaveTypeId_year: { employeeId: employee.id, leaveTypeId: leaveType.id, year: payload.year } },
+            create: { companyId: employee.companyId, employeeId: employee.id, leaveTypeId: leaveType.id, year: payload.year, ...data },
+            update: data,
+        })
+
+        const [balance] = await leaveCalendar.computeBalances(employee, year, [leaveType.id], tx);
+        return balance;
+    });
 }
 
 export const LeaveService = {

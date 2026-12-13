@@ -81,12 +81,12 @@ export interface ICompanyCalendar {
 }
 
 /** Every policy mapping, holiday and approved leave of a company that can affect dates in [fromDate, toDate]. */
-const loadCompanyCalendar = async (companyId: string, fromDate: string, toDate: string): Promise<ICompanyCalendar> => {
+const loadCompanyCalendar = async (companyId: string, fromDate: string, toDate: string, db: Prisma.TransactionClient = prisma): Promise<ICompanyCalendar> => {
     const from = dateTimeUtils.toDbDate(fromDate);
     const to = dateTimeUtils.toDbDate(toDate);
 
     const [mappings, holidays, leaves, visits] = await Promise.all([
-        prisma.attendancePolicyMapping.findMany({
+        db.attendancePolicyMapping.findMany({
             where: {
                 companyId,
                 effectiveDate: { lte: to },
@@ -94,15 +94,15 @@ const loadCompanyCalendar = async (companyId: string, fromDate: string, toDate: 
             },
             include: policyInclude,
         }),
-        prisma.holiday.findMany({
+        db.holiday.findMany({
             where: { companyId, isDeleted: false, fromDate: { lte: to }, toDate: { gte: from } },
             include: { scopes: true },
         }),
-        prisma.leaveApplication.findMany({
+        db.leaveApplication.findMany({
             where: { companyId, status: RequestStatus.APPROVED, fromDate: { lte: to }, toDate: { gte: from } },
             select: leaveSelect,
         }),
-        prisma.visitApplication.findMany({
+        db.visitApplication.findMany({
             where: { companyId, status: RequestStatus.APPROVED, fromDate: { lte: to }, toDate: { gte: from } },
             select: visitSelect,
         }),

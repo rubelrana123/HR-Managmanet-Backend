@@ -23,7 +23,11 @@ const allowed = (req: Request): Prisma.UserWhereInput => ({
 const version = z.number().int().nonnegative();
 const grantsInput = z.object({
     version, grants: z.array(grantSchema).max(permissionCatalog.length)
-        .refine(grants => new Set(grants.map(grant => grant.permission)).size === grants.length, "Duplicate permission"),
+        .refine(grants => new Set(grants.map(grant => grant.permission)).size === grants.length, "Duplicate permission")
+        .refine(grants => {
+            const permissions = new Set(grants.map(grant => grant.permission));
+            return !permissions.has("leave.balances.write") || permissions.has("leave.balances.read");
+        }, "Grant leave balance read access before allowing adjustments."),
 });
 const statusInput = z.object({ version, status: z.enum(["ACTIVE", "BLOCKED"]) });
 const accessInput = grantsInput.partial({ grants: true }).extend({ status: statusInput.shape.status.optional() })

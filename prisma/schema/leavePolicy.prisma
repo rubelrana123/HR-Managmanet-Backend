@@ -102,6 +102,7 @@ model LeaveEncashmentPolicy {
 
 // LV-7: encashed days; deducted from the leave balance of that leave year.
 model LeaveEncashment {
+  idempotencyKey String? @db.Uuid
   id          String   @id @default(uuid(7))
   year        Int // leave-year key, like LeaveBalance.year
   days        Float
@@ -121,6 +122,7 @@ model LeaveEncashment {
   leaveType   LeaveType @relation(fields: [leaveTypeId], references: [id], onDelete: Restrict)
 
   @@index([companyId, year])
+  @@unique([employeeId, idempotencyKey])
   @@index([employeeId, leaveTypeId, year])
   @@map("leave_encashments")
 }

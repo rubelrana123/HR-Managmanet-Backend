@@ -2,6 +2,7 @@
  * Company-wide leave settings (spec LV-6, LV-7): the leave process policy and the leave encashment
  * policy. One row each per company; before a company saves one, the defaults apply.
  */
+import type { Prisma } from "../../../generated/prisma/client";
 import status from "http-status";
 import { EncashmentBasis } from "../../../generated/prisma/enums";
 import AppError from "../../errorHelpers/AppError";
@@ -44,8 +45,8 @@ export const DEFAULT_ENCASHMENT_POLICY = {
 };
 
 /** Stored policy (Decimal → number) or the defaults. */
-const readEncashmentPolicy = async (companyId: string) => {
-    const row = await prisma.leaveEncashmentPolicy.findUnique({ where: { companyId } });
+const readEncashmentPolicy = async (companyId: string, db: Prisma.TransactionClient = prisma) => {
+    const row = await db.leaveEncashmentPolicy.findUnique({ where: { companyId } });
     if (!row) return { companyId, ...DEFAULT_ENCASHMENT_POLICY, isDefault: true, updatedAt: null as Date | null };
     return {
         companyId,

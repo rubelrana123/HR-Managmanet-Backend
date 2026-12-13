@@ -1,6 +1,7 @@
 import z from "zod";
 
 export const createEncashmentZodSchema = z.object({
+    idempotencyKey: z.uuid().optional(),
     employeeId: z.uuid("Employee ID must be a valid UUID"),
     leaveTypeId: z.uuid("Leave type ID must be a valid UUID"),
     days: z.number("Days must be a number").positive("Days must be more than 0").max(366)

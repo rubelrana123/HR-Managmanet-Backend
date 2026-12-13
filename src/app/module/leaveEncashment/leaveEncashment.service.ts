@@ -46,15 +46,21 @@ const findEmployee = async (user: IRequestUser, employeeId: string) => {
  * How many days of each eligible type an employee can encash now:
  * remaining − days to keep, capped by what's left of the yearly encashment limit.
  */
-const getEncashable = async (user: IRequestUser, query: IEncashmentPreviewQuery) => {
-    const employee = await findEmployee(user, query.employeeId);
+const getEncashable = async (user: IRequestUser, query: IEncashmentPreviewQuery) =>
+    calculateEncashable(await findEmployee(user, query.employeeId), query.year, prisma);
+
+const calculateEncashable = async (
+    employee: Awaited<ReturnType<typeof findEmployee>>,
+    year: number | undefined,
+    db: Prisma.TransactionClient,
+) => {
     const [policy, leaveYear] = await Promise.all([
-        LeavePolicyService.readEncashmentPolicy(employee.companyId),
-        leaveCalendar.resolveLeaveYear(employee.companyId, query.year),
+        LeavePolicyService.readEncashmentPolicy(employee.companyId, db),
+        leaveCalendar.resolveLeaveYear(employee.companyId, year, db),
     ]);
 
     const balances = policy.leaveTypeIds.length
-        ? await leaveCalendar.computeBalances(employee, leaveYear, policy.leaveTypeIds)
+        ? await leaveCalendar.computeBalances(employee, leaveYear, policy.leaveTypeIds, db)
         : [];
 
     const types = balances.map((b) => {
@@ -69,38 +75,57 @@ const getEncashable = async (user: IRequestUser, query: IEncashmentPreviewQuery)
 }
 
 const createEncashment = async (payload: ICreateEncashmentPayload, user: IRequestUser) => {
-    const preview = await getEncashable(user, { employeeId: payload.employeeId, year: payload.year });
-    const { policy, leaveYear } = preview;
-
-    if (!policy.isEnabled) throw new AppError(status.BAD_REQUEST, "Leave encashment is turned off in the encashment policy");
-    leaveCalendar.assertLeaveYearOpen(leaveYear);
-
-    const type = preview.types.find((t) => t.leaveType.id === payload.leaveTypeId);
-    if (!type) throw new AppError(status.BAD_REQUEST, "This leave type can't be encashed under the encashment policy");
-    if (payload.days > type.encashable) {
-        throw new AppError(status.BAD_REQUEST, `At most ${type.encashable} day(s) of ${type.leaveType.name} can be encashed now`);
-    }
-
-    const amount = policy.basis === EncashmentBasis.FIXED && policy.fixedAmountPerDay !== null
-        ? Math.round(payload.days * policy.fixedAmountPerDay * 100) / 100
-        : null;
-
     const employee = await findEmployee(user, payload.employeeId);
-    const row = await prisma.leaveEncashment.create({
-        data: {
-            companyId: employee.companyId,
-            employeeId: employee.id,
-            leaveTypeId: payload.leaveTypeId,
-            year: leaveYear.key,
-            days: payload.days,
-            amount,
-            salaryMonth: payload.salaryMonth ?? null,
-            remarks: payload.remarks ?? null,
-            createdById: user.userId,
-        },
-        include,
-    })
-    return serialize(row);
+    return leaveCalendar.withEmployeeLock(employee.id, async (tx) => {
+        const { idempotencyKey } = payload;
+        if (idempotencyKey) {
+            const existing = await tx.leaveEncashment.findUnique({
+                where: { employeeId_idempotencyKey: { employeeId: employee.id, idempotencyKey } },
+                include,
+            });
+            if (existing) {
+                if (existing.createdById !== user.userId || existing.leaveTypeId !== payload.leaveTypeId
+                    || existing.days !== payload.days || (payload.year !== undefined && existing.year !== payload.year)
+                    || existing.salaryMonth !== (payload.salaryMonth ?? null) || existing.remarks !== (payload.remarks ?? null)) {
+                    throw new AppError(status.CONFLICT, "This submission key belongs to a different encashment.");
+                }
+                return serialize(existing);
+            }
+        }
+
+        const preview = await calculateEncashable(employee, payload.year, tx);
+        const { policy, leaveYear } = preview;
+
+        if (!policy.isEnabled) throw new AppError(status.BAD_REQUEST, "Leave encashment is turned off in the encashment policy");
+        leaveCalendar.assertLeaveYearOpen(leaveYear);
+
+        const type = preview.types.find((t) => t.leaveType.id === payload.leaveTypeId);
+        if (!type) throw new AppError(status.BAD_REQUEST, "This leave type can't be encashed under the encashment policy");
+        if (payload.days > type.encashable) {
+            throw new AppError(status.BAD_REQUEST, `At most ${type.encashable} day(s) of ${type.leaveType.name} can be encashed now`);
+        }
+
+        const amount = policy.basis === EncashmentBasis.FIXED && policy.fixedAmountPerDay !== null
+            ? Math.round(payload.days * policy.fixedAmountPerDay * 100) / 100
+            : null;
+
+        const row = await tx.leaveEncashment.create({
+            data: {
+                idempotencyKey,
+                companyId: employee.companyId,
+                employeeId: employee.id,
+                leaveTypeId: payload.leaveTypeId,
+                year: leaveYear.key,
+                days: payload.days,
+                amount,
+                salaryMonth: payload.salaryMonth ?? null,
+                remarks: payload.remarks ?? null,
+                createdById: user.userId,
+            },
+            include,
+        })
+        return serialize(row);
+    });
 }
 
 const getEncashments = async (user: IRequestUser, query: IEncashmentQuery) => {

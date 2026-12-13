@@ -14,7 +14,7 @@
  *             − taken − pending − encashed            (null for unpaid types: no limit)
  */
 import status from "http-status";
-import { LeaveProcessPolicy } from "../../../generated/prisma/client";
+import { LeaveProcessPolicy, Prisma } from "../../../generated/prisma/client";
 import { RequestStatus } from "../../../generated/prisma/enums";
 import AppError from "../../errorHelpers/AppError";
 import { prisma } from "../../lib/prisma";
@@ -59,8 +59,8 @@ const yearBounds = (year: number) => ({
  * Calendar-year fallback for `year`, cut short around configured leave years that overlap it
  * (`date`, when given, picks the uncovered stretch containing it).
  */
-const calendarYear = async (companyId: string, year: number, date?: string): Promise<ILeaveYear> => {
-    const keyTaken = await prisma.leaveYear.findFirst({ where: { companyId, endDate: yearBounds(year) }, select: { name: true } });
+const calendarYear = async (companyId: string, year: number, date: string | undefined, db: Prisma.TransactionClient = prisma): Promise<ILeaveYear> => {
+    const keyTaken = await db.leaveYear.findFirst({ where: { companyId, endDate: yearBounds(year) }, select: { name: true } });
     if (keyTaken) {
         throw new AppError(
             status.BAD_REQUEST,
@@ -70,7 +70,7 @@ const calendarYear = async (companyId: string, year: number, date?: string): Pro
 
     let from = `${year}-01-01`;
     let to = `${year}-12-31`;
-    const overlapping = await prisma.leaveYear.findMany({
+    const overlapping = await db.leaveYear.findMany({
         where: { companyId, startDate: { lte: dateTimeUtils.toDbDate(to) }, endDate: { gte: dateTimeUtils.toDbDate(from) } },
     });
     for (const row of overlapping) {
@@ -86,30 +86,30 @@ const calendarYear = async (companyId: string, year: number, date?: string): Pro
 }
 
 /** The leave year containing `date` (calendar-year fallback if none is configured for it). */
-const leaveYearForDate = async (companyId: string, date: string): Promise<ILeaveYear> => {
-    const db = dateTimeUtils.toDbDate(date);
-    const row = await prisma.leaveYear.findFirst({ where: { companyId, startDate: { lte: db }, endDate: { gte: db } } });
-    return row ? fromRow(row) : calendarYear(companyId, Number(date.slice(0, 4)), date);
+const leaveYearForDate = async (companyId: string, date: string, db: Prisma.TransactionClient = prisma): Promise<ILeaveYear> => {
+    const targetDate = dateTimeUtils.toDbDate(date);
+    const row = await db.leaveYear.findFirst({ where: { companyId, startDate: { lte: targetDate }, endDate: { gte: targetDate } } });
+    return row ? fromRow(row) : calendarYear(companyId, Number(date.slice(0, 4)), date, db);
 }
 
 /** The leave year with balance key `key` (the one ending in that year), else the calendar-year fallback. */
-const leaveYearByKey = async (companyId: string, key: number): Promise<ILeaveYear> => {
-    const row = await prisma.leaveYear.findFirst({ where: { companyId, endDate: yearBounds(key) }, orderBy: { endDate: "desc" } });
-    return row ? fromRow(row) : calendarYear(companyId, key);
+const leaveYearByKey = async (companyId: string, key: number, db: Prisma.TransactionClient = prisma): Promise<ILeaveYear> => {
+    const row = await db.leaveYear.findFirst({ where: { companyId, endDate: yearBounds(key) }, orderBy: { endDate: "desc" } });
+    return row ? fromRow(row) : calendarYear(companyId, key, undefined, db);
 }
 
 /** Today in the company's office time zone. */
-const companyToday = async (companyId: string) => {
-    const company = await prisma.company.findUnique({ where: { id: companyId }, select: { timeZone: true } });
+const companyToday = async (companyId: string, db: Prisma.TransactionClient = prisma) => {
+    const company = await db.company.findUnique({ where: { id: companyId }, select: { timeZone: true } });
     return dateTimeUtils.todayIn(company?.timeZone || DEFAULT_TIME_ZONE);
 }
 
 /** The running leave year (the one containing today). */
-const currentLeaveYear = async (companyId: string) => leaveYearForDate(companyId, await companyToday(companyId));
+const currentLeaveYear = async (companyId: string, db: Prisma.TransactionClient = prisma) => leaveYearForDate(companyId, await companyToday(companyId, db), db);
 
 /** `year` given → that leave year; otherwise the running one. */
-const resolveLeaveYear = (companyId: string, key?: number) =>
-    key ? leaveYearByKey(companyId, key) : currentLeaveYear(companyId);
+const resolveLeaveYear = (companyId: string, key?: number, db: Prisma.TransactionClient = prisma) =>
+    key ? leaveYearByKey(companyId, key, db) : currentLeaveYear(companyId, db);
 
 const assertLeaveYearOpen = (leaveYear: ILeaveYear) => {
     if (leaveYear.isClosed) {
@@ -134,8 +134,8 @@ export const DEFAULT_PROCESS_POLICY: Omit<IProcessPolicy, "companyId"> = {
     maxVisitDays: 31,
 };
 
-const getProcessPolicy = async (companyId: string): Promise<IProcessPolicy> => {
-    const row = await prisma.leaveProcessPolicy.findUnique({ where: { companyId } });
+const getProcessPolicy = async (companyId: string, db: Prisma.TransactionClient = prisma): Promise<IProcessPolicy> => {
+    const row = await db.leaveProcessPolicy.findUnique({ where: { companyId } });
     if (!row) return { companyId, ...DEFAULT_PROCESS_POLICY };
     return {
         companyId,
@@ -180,36 +180,39 @@ const computeBalancesBulk = async (
     employees: IBalanceEmployee[],
     leaveYear: ILeaveYear,
     leaveTypeIds?: string[],
+    db: Prisma.TransactionClient = prisma,
+    excludeApplicationId?: string,
 ) => {
     const employeeIds = employees.map((e) => e.id);
     const groupIds = [...new Set(employees.map((e) => e.leaveGroupId).filter((g): g is string => !!g))];
     const typeFilter = leaveTypeIds ? { leaveTypeId: { in: leaveTypeIds } } : {};
 
     const [types, balances, sums, encashed, groupTypes, policy] = await Promise.all([
-        prisma.leaveType.findMany({
+        db.leaveType.findMany({
             where: { companyId, isDeleted: false, ...(leaveTypeIds && { id: { in: leaveTypeIds } }) },
             orderBy: { name: "asc" },
         }),
-        prisma.leaveBalance.findMany({ where: { employeeId: { in: employeeIds }, year: leaveYear.key, ...typeFilter } }),
-        prisma.leaveApplication.groupBy({
+        db.leaveBalance.findMany({ where: { employeeId: { in: employeeIds }, year: leaveYear.key, ...typeFilter } }),
+        db.leaveApplication.groupBy({
             by: ["employeeId", "leaveTypeId", "status"],
             where: {
                 employeeId: { in: employeeIds },
                 status: { in: ACTIVE_LEAVE_STATUSES },
+                ...(excludeApplicationId && { id: { not: excludeApplicationId } }),
                 fromDate: { gte: dateTimeUtils.toDbDate(leaveYear.from), lte: dateTimeUtils.toDbDate(leaveYear.to) },
                 ...typeFilter,
             },
             _sum: { dayCount: true },
         }),
-        prisma.leaveEncashment.groupBy({
+        db.leaveEncashment.groupBy({
             by: ["employeeId", "leaveTypeId"],
             where: { employeeId: { in: employeeIds }, year: leaveYear.key, ...typeFilter },
             _sum: { days: true },
         }),
         groupIds.length
-            ? prisma.leaveGroupType.findMany({ where: { leaveGroupId: { in: groupIds }, ...typeFilter } })
+            ? db.leaveGroupType.findMany({ where: { leaveGroupId: { in: groupIds }, ...typeFilter } })
             : Promise.resolve([]),
-        getProcessPolicy(companyId),
+        getProcessPolicy(companyId, db),
     ]);
 
     const key = (...parts: string[]) => parts.join("|");
@@ -265,9 +268,21 @@ const computeBalances = async (
     employee: IBalanceEmployee & { companyId: string },
     leaveYear: ILeaveYear,
     leaveTypeIds?: string[],
-) => (await computeBalancesBulk(employee.companyId, [employee], leaveYear, leaveTypeIds)).get(employee.id) ?? [];
+    db: Prisma.TransactionClient = prisma,
+    excludeApplicationId?: string,
+) => (await computeBalancesBulk(employee.companyId, [employee], leaveYear, leaveTypeIds, db, excludeApplicationId)).get(employee.id) ?? [];
+
+// All leave reservations and payouts for an employee must read balances after
+// taking the same row lock, including when no LeaveBalance override exists.
+const withEmployeeLock = <T>(employeeId: string, work: (tx: Prisma.TransactionClient) => Promise<T>) =>
+    prisma.$transaction(async (tx) => {
+        const rows = await tx.$queryRaw<{ id: string }[]>`SELECT id FROM "employees" WHERE id = ${employeeId} FOR UPDATE`;
+        if (!rows.length) throw new AppError(status.NOT_FOUND, "Employee not found");
+        return work(tx);
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
 
 export const leaveCalendar = {
+    withEmployeeLock,
     leaveYearForDate,
     leaveYearByKey,
     currentLeaveYear,

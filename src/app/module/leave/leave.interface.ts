@@ -16,6 +16,7 @@ export type ILeavePreviewQuery = Omit<IApplyLeavePayload, "reason"> & {
 };
 
 export interface IDecideLeavePayload {
+    expectedUpdatedAt?: string;
     status: "APPROVED" | "REJECTED";
     remarks?: string;
 }
@@ -26,6 +27,7 @@ export interface IMyLeaveQuery {
 }
 
 export interface ILeaveQuery {
+    orderBy?: "fromDate";
     companyId?: string;
     status?: RequestStatus;
     employeeId?: string;

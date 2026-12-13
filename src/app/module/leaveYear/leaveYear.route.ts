@@ -10,7 +10,9 @@ const router = Router();
 const admins = [Role.SUPER_ADMIN, Role.ADMIN];
 
 router.post("/", checkPermission("leave.settings.write"), validateRequest(createLeaveYearZodSchema), LeaveYearController.createLeaveYear);
-router.get("/", checkPermission("leave.settings.read"), LeaveYearController.getLeaveYears);
+router.get("/", checkPermission("leave.settings.read", [
+    "leave.balances.read", "leave.encashment.read", "leave.adjustmentReport",
+]), LeaveYearController.getLeaveYears);
 router.patch("/:id", checkPermission("leave.settings.write"), validateRequest(updateLeaveYearZodSchema), LeaveYearController.updateLeaveYear);
 router.delete("/:id", checkAuth(...admins), LeaveYearController.deleteLeaveYear);
 // closing locks the year and carries balances forward: admins only

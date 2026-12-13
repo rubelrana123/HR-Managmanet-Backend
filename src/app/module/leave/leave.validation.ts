@@ -34,6 +34,7 @@ export const leavePreviewQuerySchema = z.object({ ...leaveRange, ...onBehalfOf, 
 export const updateMyLeaveZodSchema = z.object({ ...leaveRange, reason }).superRefine(checkRange)
 
 export const decideLeaveZodSchema = z.object({
+    expectedUpdatedAt: z.iso.datetime({ offset: true }).optional(),
     status: z.enum(["APPROVED", "REJECTED"], "Status must be APPROVED or REJECTED"),
     remarks: z.string().max(255).optional(),
 })
@@ -50,6 +51,7 @@ export const myBalanceQuerySchema = z.object({
 })
 
 export const leaveQuerySchema = z.object({
+    orderBy: z.literal("fromDate").optional(),
     companyId: z.uuid().optional(),
     status: z.enum(RequestStatus).optional(),
     employeeId: z.uuid().optional(),
