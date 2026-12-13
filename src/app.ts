@@ -11,7 +11,7 @@ import { IndexRoutes } from "./app/routes";
 const app: Application = express();
 
 app.use(cors({
-    origin : [envVars.FRONTEND_URL, envVars.BETTER_AUTH_URL, "http://localhost:3000", "http://localhost:5000", "http://localhost:8081"],
+    origin : [envVars.FRONTEND_URL, envVars.BETTER_AUTH_URL, "https://roottophrmanagement.vercel.app", "http://localhost:3000", "http://localhost:5000", "http://localhost:8081"],
     credentials : true,
     methods : ["GET", "POST", "PUT", "DELETE", "PATCH"],
     allowedHeaders : ["Content-Type", "Authorization", "x-session-token"],

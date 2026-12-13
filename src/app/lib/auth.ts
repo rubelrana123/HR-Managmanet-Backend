@@ -102,7 +102,7 @@ export const auth = betterAuth({
         }
     },
 
-    trustedOrigins: [envVars.BETTER_AUTH_URL, envVars.FRONTEND_URL],
+    trustedOrigins: [envVars.BETTER_AUTH_URL, envVars.FRONTEND_URL, "https://roottophrmanagement.vercel.app"],
 
     advanced: {
         useSecureCookies: false,
