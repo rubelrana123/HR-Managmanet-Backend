@@ -35,14 +35,12 @@ const loadEnvVariables = (): EnvConfig => {
         'PORT',
         'DATABASE_URL',
         'BETTER_AUTH_SECRET',
-        'BETTER_AUTH_URL',
         'ACCESS_TOKEN_SECRET',
         'REFRESH_TOKEN_SECRET',
         'ACCESS_TOKEN_EXPIRES_IN',
         'REFRESH_TOKEN_EXPIRES_IN',
         'BETTER_AUTH_SESSION_TOKEN_EXPIRES_IN',
-        'BETTER_AUTH_SESSION_TOKEN_UPDATE_AGE',
-        'FRONTEND_URL'
+        'BETTER_AUTH_SESSION_TOKEN_UPDATE_AGE'
     ]
 
     requireEnvVariable.forEach((variable) => {
@@ -57,14 +55,14 @@ const loadEnvVariables = (): EnvConfig => {
         PORT: process.env.PORT as string,
         DATABASE_URL: process.env.DATABASE_URL as string,
         BETTER_AUTH_SECRET: process.env.BETTER_AUTH_SECRET as string,
-        BETTER_AUTH_URL: process.env.BETTER_AUTH_URL as string,
+        BETTER_AUTH_URL: process.env.BETTER_AUTH_URL || 'https://api.roottopgroup.com',
         ACCESS_TOKEN_SECRET: process.env.ACCESS_TOKEN_SECRET as string,
         REFRESH_TOKEN_SECRET: process.env.REFRESH_TOKEN_SECRET as string,
         ACCESS_TOKEN_EXPIRES_IN: process.env.ACCESS_TOKEN_EXPIRES_IN as string,
         REFRESH_TOKEN_EXPIRES_IN: process.env.REFRESH_TOKEN_EXPIRES_IN as string,
         BETTER_AUTH_SESSION_TOKEN_EXPIRES_IN: process.env.BETTER_AUTH_SESSION_TOKEN_EXPIRES_IN as string,
         BETTER_AUTH_SESSION_TOKEN_UPDATE_AGE: process.env.BETTER_AUTH_SESSION_TOKEN_UPDATE_AGE as string,
-        FRONTEND_URL: process.env.FRONTEND_URL as string,
+        FRONTEND_URL: process.env.FRONTEND_URL || 'https://hr.roottopgroup.com',
         SUPER_ADMIN_NAME: process.env.SUPER_ADMIN_NAME,
         SUPER_ADMIN_EMAIL: process.env.SUPER_ADMIN_EMAIL,
         SUPER_ADMIN_PASSWORD: process.env.SUPER_ADMIN_PASSWORD,
